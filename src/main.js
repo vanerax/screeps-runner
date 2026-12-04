@@ -1,0 +1,924 @@
+var ROLE_WORKER = 'worker';
+var ROLE_HARVESTER = 'harvester';
+var ROLE_HAULER = 'hauler';
+var ROLE_BUILDER = 'builder';
+var ROLE_UPGRADER = 'upgrader';
+var TARGET_WORKERS = 3;
+var AI_VERSION = 'bootstrap-9';
+var BASIC_WORKER_BODY = [WORK, CARRY, MOVE];
+var REPLACEMENT_TRAVEL_TICKS = 25;
+var SPAWN_LOG_INTERVAL = 25;
+var PLANNING_INTERVAL = 50;
+var MAX_NEW_SITES_PER_RUN = 3;
+var MAX_ROOM_SITES = 15;
+var MAX_GLOBAL_SITES = 90;
+var TOWER_ENERGY_TARGET_RATIO = 0.75;
+var TOWER_REPAIR_ENERGY_RATIO = 0.5;
+var TOWER_REPAIR_HITS_RATIO = 0.75;
+var STORAGE_WITHDRAW_RESERVE = 1000;
+var ROOM_STATUS_LOG_INTERVAL = 100;
+
+function getBodyCost(body) {
+    return _.sum(body, function (part) {
+        return BODYPART_COST[part];
+    });
+}
+
+function selectWorkerBody(room, productiveWorkerCount) {
+    if (productiveWorkerCount === 0) {
+        return BASIC_WORKER_BODY;
+    }
+
+    if (room.energyCapacityAvailable >= 600) {
+        return [WORK, CARRY, MOVE, WORK, CARRY, MOVE, WORK, CARRY, MOVE];
+    }
+
+    if (room.energyCapacityAvailable >= 400) {
+        return [WORK, CARRY, MOVE, WORK, CARRY, MOVE];
+    }
+
+    return BASIC_WORKER_BODY;
+}
+
+function selectRoleBody(room, role) {
+    if (role === ROLE_HARVESTER) {
+        return room.energyCapacityAvailable >= 300 ?
+            [WORK, WORK, CARRY, MOVE] : BASIC_WORKER_BODY;
+    }
+
+    if (role === ROLE_HAULER) {
+        if (room.energyCapacityAvailable >= 300) {
+            return [CARRY, CARRY, CARRY, CARRY, MOVE, MOVE];
+        }
+        return [CARRY, CARRY, MOVE];
+    }
+
+    return selectWorkerBody(room, 1);
+}
+
+function getSourceContainers(room) {
+    var sources = room.find(FIND_SOURCES);
+    var containers = room.find(FIND_STRUCTURES, {
+        filter: function (structure) {
+            return structure.structureType === STRUCTURE_CONTAINER;
+        }
+    });
+    var pairs = [];
+
+    for (var sourceIndex = 0; sourceIndex < sources.length; sourceIndex++) {
+        for (var containerIndex = 0; containerIndex < containers.length; containerIndex++) {
+            if (sources[sourceIndex].pos.inRangeTo(containers[containerIndex], 1)) {
+                pairs.push({
+                    source: sources[sourceIndex],
+                    container: containers[containerIndex]
+                });
+                break;
+            }
+        }
+    }
+
+    return pairs;
+}
+
+function canHarvestAndCarry(creep) {
+    return creep.getActiveBodyparts(WORK) > 0 &&
+           creep.getActiveBodyparts(CARRY) > 0;
+}
+
+function shouldCountForSpawnTarget(creep, replacementLeadTime) {
+    return canHarvestAndCarry(creep) &&
+           (creep.ticksToLive === undefined ||
+            creep.ticksToLive > replacementLeadTime);
+}
+
+function logSpawnStatus(spawn, message) {
+    if (!Memory.spawnStatus) {
+        Memory.spawnStatus = {};
+    }
+
+    var previous = Memory.spawnStatus[spawn.name];
+
+    if (!previous || previous.message !== message ||
+        Game.time - previous.tick >= SPAWN_LOG_INTERVAL) {
+        console.log('Spawn ' + spawn.name + ': ' + message);
+        Memory.spawnStatus[spawn.name] = {
+            message: message,
+            tick: Game.time
+        };
+    }
+}
+
+function reportVersion() {
+    if (Memory.aiVersion !== AI_VERSION) {
+        console.log('AI version: ' + AI_VERSION);
+        Memory.aiVersion = AI_VERSION;
+    }
+}
+
+function clearDeadCreepMemory() {
+    for (var name in Memory.creeps) {
+        if (!Game.creeps[name]) {
+            delete Memory.creeps[name];
+        }
+    }
+}
+
+function countAvailableRoleCreeps(room, role, replacementLeadTime) {
+    return _.filter(Game.creeps, function (creep) {
+        return creep.memory.role === role &&
+               creep.room.name === room.name &&
+               (creep.ticksToLive === undefined ||
+                creep.ticksToLive > replacementLeadTime);
+    }).length;
+}
+
+function selectNextRole(room, sourceContainers) {
+    var roleTargets = [
+        { role: ROLE_HARVESTER, count: sourceContainers.length },
+        { role: ROLE_HAULER, count: Math.max(1, sourceContainers.length) },
+        { role: ROLE_BUILDER, count: 1 },
+        { role: ROLE_UPGRADER, count: 1 }
+    ];
+
+    for (var index = 0; index < roleTargets.length; index++) {
+        var target = roleTargets[index];
+        var body = selectRoleBody(room, target.role);
+        var replacementLeadTime = body.length * CREEP_SPAWN_TIME +
+                                  REPLACEMENT_TRAVEL_TICKS;
+
+        if (countAvailableRoleCreeps(room, target.role, replacementLeadTime) <
+            target.count) {
+            return { role: target.role, body: body, target: target.count };
+        }
+    }
+
+    return null;
+}
+
+function spawnCreepForRole(spawn, role, body, currentCount, targetCount) {
+    var bodyCost = getBodyCost(body);
+
+    if (spawn.room.energyAvailable < bodyCost) {
+        return;
+    }
+
+    var name = role + Game.time + '-' + spawn.name;
+    var result = spawn.spawnCreep(
+        body,
+        name,
+        { memory: { role: role, working: false } }
+    );
+
+    if (result === OK) {
+        console.log(
+            'Spawning ' + name + ' (' + currentCount + '/' +
+            targetCount + ', cost: ' + bodyCost + ')'
+        );
+    } else {
+        logSpawnStatus(spawn, 'spawn failed with code ' + result);
+    }
+}
+
+function spawnCreeps() {
+    for (var spawnName in Game.spawns) {
+        var spawn = Game.spawns[spawnName];
+        var sourceContainers = getSourceContainers(spawn.room);
+        var workers = _.filter(Game.creeps, function (creep) {
+            return creep.memory.role === ROLE_WORKER &&
+                   creep.room.name === spawn.room.name;
+        });
+        var productiveWorkers = _.filter(workers, canHarvestAndCarry);
+        var body = selectWorkerBody(spawn.room, productiveWorkers.length);
+        var bodyCost = getBodyCost(body);
+        var replacementLeadTime = body.length * CREEP_SPAWN_TIME +
+                                  REPLACEMENT_TRAVEL_TICKS;
+        var availableWorkers = _.filter(workers, function (creep) {
+            return shouldCountForSpawnTarget(creep, replacementLeadTime);
+        });
+
+        if (!spawn.spawning && productiveWorkers.length === 0 &&
+            countAvailableRoleCreeps(spawn.room, ROLE_HARVESTER, 0) === 0) {
+            if (spawn.room.energyAvailable < bodyCost) {
+                logSpawnStatus(
+                    spawn,
+                    'recovery waiting for energy (' +
+                    spawn.room.energyAvailable + '/' + bodyCost + ')'
+                );
+            } else {
+                spawnCreepForRole(spawn, ROLE_WORKER, BASIC_WORKER_BODY, 0, 1);
+            }
+        } else if (!spawn.spawning && sourceContainers.length === 0 &&
+                   availableWorkers.length < TARGET_WORKERS) {
+            spawnCreepForRole(
+                spawn,
+                ROLE_WORKER,
+                body,
+                availableWorkers.length,
+                TARGET_WORKERS
+            );
+        } else if (!spawn.spawning && sourceContainers.length > 0) {
+            var nextRole = selectNextRole(spawn.room, sourceContainers);
+
+            if (nextRole) {
+                var currentCount = countAvailableRoleCreeps(
+                    spawn.room,
+                    nextRole.role,
+                    nextRole.body.length * CREEP_SPAWN_TIME +
+                    REPLACEMENT_TRAVEL_TICKS
+                );
+                spawnCreepForRole(
+                    spawn,
+                    nextRole.role,
+                    nextRole.body,
+                    currentCount,
+                    nextRole.target
+                );
+            }
+        }
+
+        if (spawn.spawning) {
+            var spawningCreep = Game.creeps[spawn.spawning.name];
+            spawn.room.visual.text(
+                'Spawning ' + spawn.spawning.name,
+                spawn.pos.x + 1,
+                spawn.pos.y,
+                { align: 'left', opacity: 0.8 }
+            );
+        }
+    }
+}
+
+function updateWorkingState(creep) {
+    if (creep.memory.working && creep.store[RESOURCE_ENERGY] === 0) {
+        creep.memory.working = false;
+        creep.say('harvest');
+    }
+
+    if (!creep.memory.working && creep.store.getFreeCapacity() === 0) {
+        creep.memory.working = true;
+        creep.say('work');
+    }
+}
+
+function harvestEnergy(creep) {
+    var source = creep.pos.findClosestByPath(FIND_SOURCES_ACTIVE);
+    if (source && creep.harvest(source) === ERR_NOT_IN_RANGE) {
+        creep.moveTo(source, { visualizePathStyle: { stroke: '#ffaa00' } });
+    }
+}
+
+function withdrawContainerEnergy(creep) {
+    var container = creep.pos.findClosestByPath(FIND_STRUCTURES, {
+        filter: function (structure) {
+            return structure.structureType === STRUCTURE_CONTAINER &&
+                   structure.store[RESOURCE_ENERGY] > 0;
+        }
+    });
+
+    if (!container) {
+        return false;
+    }
+
+    if (creep.withdraw(container, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
+        creep.moveTo(container, { visualizePathStyle: { stroke: '#ffaa00' } });
+    }
+    return true;
+}
+
+function withdrawStorageEnergy(creep) {
+    var storage = creep.room.storage;
+
+    if (!storage || storage.store[RESOURCE_ENERGY] <= STORAGE_WITHDRAW_RESERVE) {
+        return false;
+    }
+
+    if (creep.withdraw(storage, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
+        creep.moveTo(storage, { visualizePathStyle: { stroke: '#ffaa00' } });
+    }
+    return true;
+}
+
+function findEnergyTarget(creep) {
+    var essentialTarget = creep.pos.findClosestByPath(FIND_MY_STRUCTURES, {
+        filter: function (structure) {
+            return (structure.structureType === STRUCTURE_SPAWN ||
+                    structure.structureType === STRUCTURE_EXTENSION) &&
+                   structure.store.getFreeCapacity(RESOURCE_ENERGY) > 0;
+        }
+    });
+
+    if (essentialTarget) {
+        return essentialTarget;
+    }
+
+    return creep.pos.findClosestByPath(FIND_MY_STRUCTURES, {
+        filter: function (structure) {
+            return structure.structureType === STRUCTURE_TOWER &&
+                   structure.store[RESOURCE_ENERGY] <
+                   structure.store.getCapacity(RESOURCE_ENERGY) *
+                   TOWER_ENERGY_TARGET_RATIO;
+        }
+    });
+}
+
+function transferToEnergyTarget(creep) {
+    var target = findEnergyTarget(creep);
+
+    if (!target) {
+        return false;
+    }
+
+    if (creep.transfer(target, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
+        creep.moveTo(target, { visualizePathStyle: { stroke: '#ffffff' } });
+    }
+    return true;
+}
+
+function deliverBuildOrUpgrade(creep) {
+    if (transferToEnergyTarget(creep)) {
+        return;
+    }
+
+    var constructionSite = creep.pos.findClosestByPath(FIND_MY_CONSTRUCTION_SITES);
+
+    if (constructionSite) {
+        if (creep.build(constructionSite) === ERR_NOT_IN_RANGE) {
+            creep.moveTo(constructionSite, {
+                visualizePathStyle: { stroke: '#00ff00' },
+                range: 3
+            });
+        }
+        return;
+    }
+
+    if (creep.room.controller &&
+        creep.upgradeController(creep.room.controller) === ERR_NOT_IN_RANGE) {
+        creep.moveTo(creep.room.controller, {
+            visualizePathStyle: { stroke: '#00ffff' },
+            range: 3
+        });
+    }
+}
+
+function runWorker(creep) {
+    updateWorkingState(creep);
+
+    if (creep.memory.working) {
+        deliverBuildOrUpgrade(creep);
+    } else {
+        harvestEnergy(creep);
+    }
+}
+
+function assignHarvesterPair(creep, pairs) {
+    var assignments = {};
+
+    for (var name in Game.creeps) {
+        var other = Game.creeps[name];
+        if (other.name !== creep.name &&
+            other.memory.role === ROLE_HARVESTER &&
+            other.memory.containerId) {
+            assignments[other.memory.containerId] = true;
+        }
+    }
+
+    var pair = _.find(pairs, function (candidate) {
+        return !assignments[candidate.container.id];
+    }) || pairs[0];
+
+    if (pair) {
+        creep.memory.sourceId = pair.source.id;
+        creep.memory.containerId = pair.container.id;
+    }
+
+    return pair;
+}
+
+function runHarvester(creep) {
+    var pairs = getSourceContainers(creep.room);
+    var source = creep.memory.sourceId && Game.getObjectById(creep.memory.sourceId);
+    var container = creep.memory.containerId &&
+                    Game.getObjectById(creep.memory.containerId);
+    var pair;
+
+    if (source && container) {
+        pair = { source: source, container: container };
+    } else {
+        pair = assignHarvesterPair(creep, pairs);
+    }
+
+    if (!pair || !pair.container) {
+        harvestEnergy(creep);
+        return;
+    }
+
+    if (!creep.pos.isEqualTo(pair.container.pos)) {
+        creep.moveTo(pair.container, { visualizePathStyle: { stroke: '#ffaa00' } });
+        return;
+    }
+
+    if (creep.store.getFreeCapacity(RESOURCE_ENERGY) === 0) {
+        creep.transfer(pair.container, RESOURCE_ENERGY);
+    }
+    creep.harvest(pair.source);
+}
+
+function runHauler(creep) {
+    updateWorkingState(creep);
+
+    if (creep.memory.working) {
+        if (!transferToEnergyTarget(creep)) {
+            var storage = creep.room.storage;
+
+            if (storage && storage.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
+                if (creep.transfer(storage, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
+                    creep.moveTo(storage, {
+                        visualizePathStyle: { stroke: '#ffff00' }
+                    });
+                }
+            } else {
+                creep.say('idle');
+            }
+        }
+    } else {
+        if (!withdrawContainerEnergy(creep) &&
+            creep.store[RESOURCE_ENERGY] > 0) {
+            creep.memory.working = true;
+        }
+    }
+}
+
+function acquireEnergy(creep) {
+    if (!withdrawStorageEnergy(creep) &&
+        !withdrawContainerEnergy(creep) &&
+        creep.getActiveBodyparts(WORK) > 0) {
+        harvestEnergy(creep);
+    }
+}
+
+function runBuilder(creep) {
+    updateWorkingState(creep);
+
+    if (!creep.memory.working) {
+        acquireEnergy(creep);
+        return;
+    }
+
+    var constructionSite = creep.pos.findClosestByPath(FIND_MY_CONSTRUCTION_SITES);
+
+    if (constructionSite) {
+        if (creep.build(constructionSite) === ERR_NOT_IN_RANGE) {
+            creep.moveTo(constructionSite, {
+                visualizePathStyle: { stroke: '#00ff00' },
+                range: 3
+            });
+        }
+    } else if (creep.room.controller &&
+               creep.upgradeController(creep.room.controller) === ERR_NOT_IN_RANGE) {
+        creep.moveTo(creep.room.controller, {
+            visualizePathStyle: { stroke: '#00ffff' },
+            range: 3
+        });
+    }
+}
+
+function runUpgrader(creep) {
+    updateWorkingState(creep);
+
+    if (!creep.memory.working) {
+        acquireEnergy(creep);
+        return;
+    }
+
+    if (creep.room.controller &&
+        creep.upgradeController(creep.room.controller) === ERR_NOT_IN_RANGE) {
+        creep.moveTo(creep.room.controller, {
+            visualizePathStyle: { stroke: '#00ffff' },
+            range: 3
+        });
+    }
+}
+
+function isWalkableTerrain(room, x, y) {
+    return x > 0 && x < 49 && y > 0 && y < 49 &&
+           room.getTerrain().get(x, y) !== TERRAIN_MASK_WALL;
+}
+
+function isOpenForBuilding(room, x, y) {
+    return isWalkableTerrain(room, x, y) &&
+           room.lookForAt(LOOK_STRUCTURES, x, y).length === 0 &&
+           room.lookForAt(LOOK_CONSTRUCTION_SITES, x, y).length === 0;
+}
+
+function tryCreateSite(room, x, y, structureType, planState) {
+    if (planState.remaining <= 0 ||
+        room.find(FIND_MY_CONSTRUCTION_SITES).length >= MAX_ROOM_SITES ||
+        _.size(Game.constructionSites) >= MAX_GLOBAL_SITES) {
+        return false;
+    }
+
+    var result = room.createConstructionSite(x, y, structureType);
+
+    if (result === OK) {
+        planState.remaining--;
+        console.log(
+            'Planning ' + structureType + ' at ' + room.name +
+            ' (' + x + ',' + y + ')'
+        );
+        return true;
+    }
+
+    return false;
+}
+
+function countStructuresAndSites(room, structureType) {
+    var structures = room.find(FIND_STRUCTURES, {
+        filter: function (structure) {
+            return structure.structureType === structureType;
+        }
+    }).length;
+    var sites = room.find(FIND_MY_CONSTRUCTION_SITES, {
+        filter: function (site) {
+            return site.structureType === structureType;
+        }
+    }).length;
+
+    return structures + sites;
+}
+
+function planSourceContainers(room, spawn, planState) {
+    var sources = room.find(FIND_SOURCES);
+
+    for (var sourceIndex = 0;
+         sourceIndex < sources.length && planState.remaining > 0;
+         sourceIndex++) {
+        var source = sources[sourceIndex];
+        var nearbyStructures = source.pos.findInRange(FIND_STRUCTURES, 1, {
+            filter: function (structure) {
+                return structure.structureType === STRUCTURE_CONTAINER;
+            }
+        });
+        var nearbySites = source.pos.findInRange(FIND_MY_CONSTRUCTION_SITES, 1, {
+            filter: function (site) {
+                return site.structureType === STRUCTURE_CONTAINER;
+            }
+        });
+
+        if (nearbyStructures.length > 0 || nearbySites.length > 0) {
+            continue;
+        }
+
+        var candidates = [];
+        for (var x = source.pos.x - 1; x <= source.pos.x + 1; x++) {
+            for (var y = source.pos.y - 1; y <= source.pos.y + 1; y++) {
+                if (isOpenForBuilding(room, x, y)) {
+                    candidates.push({ x: x, y: y });
+                }
+            }
+        }
+        candidates.sort(function (left, right) {
+            var leftRange = spawn.pos.getRangeTo(left.x, left.y);
+            var rightRange = spawn.pos.getRangeTo(right.x, right.y);
+            return leftRange - rightRange || left.x - right.x || left.y - right.y;
+        });
+
+        if (candidates.length > 0) {
+            tryCreateSite(
+                room,
+                candidates[0].x,
+                candidates[0].y,
+                STRUCTURE_CONTAINER,
+                planState
+            );
+        }
+    }
+}
+
+function planExtensions(room, spawn, planState) {
+    var allowed = CONTROLLER_STRUCTURES[STRUCTURE_EXTENSION][room.controller.level] || 0;
+    var needed = allowed - countStructuresAndSites(room, STRUCTURE_EXTENSION);
+    var candidates = [];
+
+    for (var range = 2; range <= 4; range++) {
+        for (var x = spawn.pos.x - range; x <= spawn.pos.x + range; x++) {
+            for (var y = spawn.pos.y - range; y <= spawn.pos.y + range; y++) {
+                if (spawn.pos.getRangeTo(x, y) === range &&
+                    (x + y) % 2 === 0 && isOpenForBuilding(room, x, y)) {
+                    candidates.push({ x: x, y: y, range: range });
+                }
+            }
+        }
+    }
+    candidates.sort(function (left, right) {
+        return left.range - right.range || left.x - right.x || left.y - right.y;
+    });
+
+    for (var index = 0;
+         index < candidates.length && needed > 0 && planState.remaining > 0;
+         index++) {
+        if (tryCreateSite(
+            room,
+            candidates[index].x,
+            candidates[index].y,
+            STRUCTURE_EXTENSION,
+            planState
+        )) {
+            needed--;
+        }
+    }
+}
+
+function planTowers(room, spawn, planState) {
+    var allowed = CONTROLLER_STRUCTURES[STRUCTURE_TOWER][room.controller.level] || 0;
+    var needed = allowed - countStructuresAndSites(room, STRUCTURE_TOWER);
+
+    if (needed <= 0) {
+        return;
+    }
+
+    var candidates = [];
+    for (var range = 2; range <= 4; range++) {
+        for (var x = spawn.pos.x - range; x <= spawn.pos.x + range; x++) {
+            for (var y = spawn.pos.y - range; y <= spawn.pos.y + range; y++) {
+                if (spawn.pos.getRangeTo(x, y) === range &&
+                    (x + y) % 2 !== 0 && isOpenForBuilding(room, x, y)) {
+                    candidates.push({ x: x, y: y, range: range });
+                }
+            }
+        }
+    }
+    candidates.sort(function (left, right) {
+        return left.range - right.range || left.x - right.x || left.y - right.y;
+    });
+
+    for (var index = 0;
+         index < candidates.length && needed > 0 && planState.remaining > 0;
+         index++) {
+        if (tryCreateSite(
+            room,
+            candidates[index].x,
+            candidates[index].y,
+            STRUCTURE_TOWER,
+            planState
+        )) {
+            needed--;
+        }
+    }
+}
+
+function planStorage(room, spawn, planState) {
+    var allowed = CONTROLLER_STRUCTURES[STRUCTURE_STORAGE][room.controller.level] || 0;
+
+    if (allowed <= 0 || countStructuresAndSites(room, STRUCTURE_STORAGE) >= allowed) {
+        return;
+    }
+
+    var candidates = [];
+    for (var range = 2; range <= 4; range++) {
+        for (var x = spawn.pos.x - range; x <= spawn.pos.x + range; x++) {
+            for (var y = spawn.pos.y - range; y <= spawn.pos.y + range; y++) {
+                if (spawn.pos.getRangeTo(x, y) === range &&
+                    (x + y) % 2 !== 0 && isOpenForBuilding(room, x, y)) {
+                    candidates.push({ x: x, y: y, range: range });
+                }
+            }
+        }
+    }
+    candidates.sort(function (left, right) {
+        var leftControllerRange = room.controller.pos.getRangeTo(left.x, left.y);
+        var rightControllerRange = room.controller.pos.getRangeTo(right.x, right.y);
+        return left.range - right.range ||
+               leftControllerRange - rightControllerRange ||
+               left.x - right.x || left.y - right.y;
+    });
+
+    if (candidates.length > 0) {
+        tryCreateSite(
+            room,
+            candidates[0].x,
+            candidates[0].y,
+            STRUCTURE_STORAGE,
+            planState
+        );
+    }
+}
+
+function planRoadPath(room, start, goal, range, planState) {
+    var path = room.findPath(start, goal, {
+        ignoreCreeps: true,
+        range: range,
+        swampCost: 2
+    });
+
+    for (var index = 0; index < path.length && planState.remaining > 0; index++) {
+        var step = path[index];
+        var structures = room.lookForAt(LOOK_STRUCTURES, step.x, step.y);
+        var sites = room.lookForAt(LOOK_CONSTRUCTION_SITES, step.x, step.y);
+        var blocked = _.some(structures, function (structure) {
+            return structure.structureType !== STRUCTURE_ROAD &&
+                   structure.structureType !== STRUCTURE_RAMPART &&
+                   structure.structureType !== STRUCTURE_CONTAINER;
+        });
+        var roadExists = _.some(structures, function (structure) {
+            return structure.structureType === STRUCTURE_ROAD;
+        }) || _.some(sites, function (site) {
+            return site.structureType === STRUCTURE_ROAD;
+        });
+
+        if (!blocked && !roadExists && sites.length === 0) {
+            tryCreateSite(room, step.x, step.y, STRUCTURE_ROAD, planState);
+        }
+    }
+}
+
+function planRoads(room, spawn, planState) {
+    var sources = room.find(FIND_SOURCES);
+
+    for (var index = 0; index < sources.length && planState.remaining > 0; index++) {
+        planRoadPath(room, spawn.pos, sources[index].pos, 1, planState);
+    }
+
+    if (room.controller && planState.remaining > 0) {
+        planRoadPath(room, spawn.pos, room.controller.pos, 3, planState);
+    }
+}
+
+function planRoom(room) {
+    if (!room.controller || !room.controller.my || room.controller.level < 2 ||
+        Game.time % PLANNING_INTERVAL !== 0) {
+        return;
+    }
+
+    var spawn = room.find(FIND_MY_SPAWNS)[0];
+    if (!spawn) {
+        return;
+    }
+
+    var planState = { remaining: MAX_NEW_SITES_PER_RUN };
+    planSourceContainers(room, spawn, planState);
+    planStorage(room, spawn, planState);
+    planExtensions(room, spawn, planState);
+    planTowers(room, spawn, planState);
+    planRoads(room, spawn, planState);
+}
+
+function findTowerRepairTarget(tower) {
+    var damagedStructures = tower.room.find(FIND_STRUCTURES, {
+        filter: function (structure) {
+            if (structure.structureType === STRUCTURE_WALL ||
+                structure.structureType === STRUCTURE_RAMPART) {
+                return false;
+            }
+
+            return structure.hits < structure.hitsMax * TOWER_REPAIR_HITS_RATIO;
+        }
+    });
+
+    return _.min(damagedStructures, function (structure) {
+        return structure.hits / structure.hitsMax;
+    });
+}
+
+function runTowers(room) {
+    var towers = room.find(FIND_MY_STRUCTURES, {
+        filter: function (structure) {
+            return structure.structureType === STRUCTURE_TOWER;
+        }
+    });
+
+    if (towers.length === 0) {
+        return;
+    }
+
+    var hostile = room.find(FIND_HOSTILE_CREEPS)[0];
+    var injuredCreep = room.find(FIND_MY_CREEPS, {
+        filter: function (creep) {
+            return creep.hits < creep.hitsMax;
+        }
+    })[0];
+
+    for (var index = 0; index < towers.length; index++) {
+        var tower = towers[index];
+
+        if (hostile) {
+            tower.attack(hostile);
+        } else if (injuredCreep) {
+            tower.heal(injuredCreep);
+        } else if (tower.store[RESOURCE_ENERGY] >=
+                   tower.store.getCapacity(RESOURCE_ENERGY) *
+                   TOWER_REPAIR_ENERGY_RATIO) {
+            var repairTarget = findTowerRepairTarget(tower);
+            if (repairTarget && repairTarget.id) {
+                tower.repair(repairTarget);
+            }
+        }
+    }
+}
+
+function getRoomRoleCounts(room) {
+    var counts = {};
+    counts[ROLE_WORKER] = 0;
+    counts[ROLE_HARVESTER] = 0;
+    counts[ROLE_HAULER] = 0;
+    counts[ROLE_BUILDER] = 0;
+    counts[ROLE_UPGRADER] = 0;
+
+    for (var name in Game.creeps) {
+        var creep = Game.creeps[name];
+        if (creep.room.name === room.name && counts[creep.memory.role] !== undefined) {
+            counts[creep.memory.role]++;
+        }
+    }
+
+    return counts;
+}
+
+function getEconomyStatus(room, counts) {
+    var sourceContainers = getSourceContainers(room).length;
+
+    if (counts[ROLE_WORKER] === 0 && counts[ROLE_HARVESTER] === 0) {
+        return 'RECOVERY';
+    }
+    if (sourceContainers === 0) {
+        return 'BOOTSTRAP';
+    }
+    if (room.storage) {
+        return 'STORAGE';
+    }
+    return 'CONTAINER';
+}
+
+function drawRoomStatus(room) {
+    if (!room.controller || !room.controller.my) {
+        return;
+    }
+
+    var counts = getRoomRoleCounts(room);
+    var status = getEconomyStatus(room, counts);
+    var storageEnergy = room.storage ? room.storage.store[RESOURCE_ENERGY] : 0;
+    var siteCount = room.find(FIND_MY_CONSTRUCTION_SITES).length;
+    var lines = [
+        AI_VERSION + ' | ' + status,
+        'RCL ' + room.controller.level +
+            ' ' + room.controller.progress + '/' + room.controller.progressTotal,
+        'Energy ' + room.energyAvailable + '/' + room.energyCapacityAvailable,
+        'Storage ' + storageEnergy + ' | Sites ' + siteCount,
+        'W' + counts[ROLE_WORKER] +
+            ' H' + counts[ROLE_HARVESTER] +
+            ' C' + counts[ROLE_HAULER] +
+            ' B' + counts[ROLE_BUILDER] +
+            ' U' + counts[ROLE_UPGRADER]
+    ];
+
+    for (var index = 0; index < lines.length; index++) {
+        room.visual.text(lines[index], 1, 1 + index, {
+            align: 'left',
+            color: index === 0 ? '#00ffcc' : '#ffffff',
+            font: 0.7,
+            opacity: 0.8
+        });
+    }
+
+    if (Game.time % ROOM_STATUS_LOG_INTERVAL === 0) {
+        console.log(
+            'Room ' + room.name + ': status=' + status +
+            ', rcl=' + room.controller.level +
+            ', energy=' + room.energyAvailable + '/' + room.energyCapacityAvailable +
+            ', storage=' + storageEnergy +
+            ', sites=' + siteCount +
+            ', roles=W' + counts[ROLE_WORKER] +
+            '/H' + counts[ROLE_HARVESTER] +
+            '/C' + counts[ROLE_HAULER] +
+            '/B' + counts[ROLE_BUILDER] +
+            '/U' + counts[ROLE_UPGRADER]
+        );
+    }
+}
+
+module.exports.loop = function () {
+    reportVersion();
+    clearDeadCreepMemory();
+    spawnCreeps();
+
+    for (var roomName in Game.rooms) {
+        var room = Game.rooms[roomName];
+        planRoom(room);
+        runTowers(room);
+        drawRoomStatus(room);
+    }
+
+    for (var name in Game.creeps) {
+        var creep = Game.creeps[name];
+        if (creep.memory.role === ROLE_WORKER) {
+            runWorker(creep);
+        } else if (creep.memory.role === ROLE_HARVESTER) {
+            runHarvester(creep);
+        } else if (creep.memory.role === ROLE_HAULER) {
+            runHauler(creep);
+        } else if (creep.memory.role === ROLE_BUILDER) {
+            runBuilder(creep);
+        } else if (creep.memory.role === ROLE_UPGRADER) {
+            runUpgrader(creep);
+        }
+    }
+};

@@ -1,0 +1,10 @@
+{
+  "name": "screeps-runner",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Screeps game scripts and deployment tooling",
+  "scripts": {
+    "check": "node --check src/main.js && node --check scripts/deploy.js",
+    "deploy": "npm run check && node scripts/deploy.js"
+  }
+}
