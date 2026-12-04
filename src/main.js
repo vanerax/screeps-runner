@@ -4,7 +4,7 @@ var ROLE_HAULER = 'hauler';
 var ROLE_BUILDER = 'builder';
 var ROLE_UPGRADER = 'upgrader';
 var TARGET_WORKERS = 3;
-var AI_VERSION = 'bootstrap-9';
+var AI_VERSION = 'bootstrap-11';
 var BASIC_WORKER_BODY = [WORK, CARRY, MOVE];
 var REPLACEMENT_TRAVEL_TICKS = 25;
 var SPAWN_LOG_INTERVAL = 25;
@@ -334,6 +334,26 @@ function transferToEnergyTarget(creep) {
     return true;
 }
 
+function transferToWorkerCreep(creep) {
+    var target = creep.pos.findClosestByPath(FIND_MY_CREEPS, {
+        filter: function (candidate) {
+            return candidate.name !== creep.name &&
+                   (candidate.memory.role === ROLE_BUILDER ||
+                    candidate.memory.role === ROLE_UPGRADER) &&
+                   candidate.store.getFreeCapacity(RESOURCE_ENERGY) > 0;
+        }
+    });
+
+    if (!target) {
+        return false;
+    }
+
+    if (creep.transfer(target, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
+        creep.moveTo(target, { visualizePathStyle: { stroke: '#ffff00' } });
+    }
+    return true;
+}
+
 function deliverBuildOrUpgrade(creep) {
     if (transferToEnergyTarget(creep)) {
         return;
@@ -428,6 +448,10 @@ function runHauler(creep) {
 
     if (creep.memory.working) {
         if (!transferToEnergyTarget(creep)) {
+            if (transferToWorkerCreep(creep)) {
+                return;
+            }
+
             var storage = creep.room.storage;
 
             if (storage && storage.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
@@ -436,8 +460,12 @@ function runHauler(creep) {
                         visualizePathStyle: { stroke: '#ffff00' }
                     });
                 }
+            } else if (creep.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
+                creep.memory.working = false;
+                creep.say('collect');
+                withdrawContainerEnergy(creep);
             } else {
-                creep.say('idle');
+                creep.say('standby');
             }
         }
     } else {
