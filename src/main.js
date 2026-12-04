@@ -4,7 +4,7 @@ var ROLE_HAULER = 'hauler';
 var ROLE_BUILDER = 'builder';
 var ROLE_UPGRADER = 'upgrader';
 var TARGET_WORKERS = 3;
-var AI_VERSION = 'bootstrap-11';
+var AI_VERSION = 'bootstrap-12';
 var BASIC_WORKER_BODY = [WORK, CARRY, MOVE];
 var REPLACEMENT_TRAVEL_TICKS = 25;
 var SPAWN_LOG_INTERVAL = 25;
@@ -12,6 +12,8 @@ var PLANNING_INTERVAL = 50;
 var MAX_NEW_SITES_PER_RUN = 3;
 var MAX_ROOM_SITES = 15;
 var MAX_GLOBAL_SITES = 90;
+var MAX_ROAD_SITES = 5;
+var BUILDER_SITES_PER_CREEP = 5;
 var TOWER_ENERGY_TARGET_RATIO = 0.75;
 var TOWER_REPAIR_ENERGY_RATIO = 0.5;
 var TOWER_REPAIR_HITS_RATIO = 0.75;
@@ -133,10 +135,42 @@ function countAvailableRoleCreeps(room, role, replacementLeadTime) {
 }
 
 function selectNextRole(room, sourceContainers) {
+    var constructionSites = room.find(FIND_MY_CONSTRUCTION_SITES);
+    var nonRoadSites = _.filter(constructionSites, function (site) {
+        return site.structureType !== STRUCTURE_ROAD;
+    });
+    var totalContainerEnergy = _.sum(sourceContainers, function (pair) {
+        return pair.container.store[RESOURCE_ENERGY];
+    });
+    var averageHaulRange = _.sum(sourceContainers, function (pair) {
+        return pair.container.pos.getRangeTo(room.find(FIND_MY_SPAWNS)[0]);
+    }) / Math.max(1, sourceContainers.length);
+    var haulerTarget = Math.max(1, sourceContainers.length);
+    var repairNeeded = room.find(FIND_STRUCTURES, {
+        filter: function (structure) {
+            return (structure.structureType === STRUCTURE_CONTAINER ||
+                    structure.structureType === STRUCTURE_ROAD) &&
+                   structure.hits < structure.hitsMax * 0.6;
+        }
+    }).length > 0;
+    var builderTarget = 0;
+
+    if (constructionSites.length > 0) {
+        builderTarget = Math.min(2, Math.max(1, Math.ceil(
+            Math.max(1, nonRoadSites.length) / BUILDER_SITES_PER_CREEP
+        )));
+    } else if (repairNeeded) {
+        builderTarget = 1;
+    }
+
+    if (totalContainerEnergy > 1000 && averageHaulRange > 15) {
+        haulerTarget++;
+    }
+
     var roleTargets = [
         { role: ROLE_HARVESTER, count: sourceContainers.length },
-        { role: ROLE_HAULER, count: Math.max(1, sourceContainers.length) },
-        { role: ROLE_BUILDER, count: 1 },
+        { role: ROLE_HAULER, count: haulerTarget },
+        { role: ROLE_BUILDER, count: builderTarget },
         { role: ROLE_UPGRADER, count: 1 }
     ];
 
@@ -354,12 +388,63 @@ function transferToWorkerCreep(creep) {
     return true;
 }
 
+function getConstructionPriority(structureType) {
+    var priorities = {};
+    priorities[STRUCTURE_SPAWN] = 1;
+    priorities[STRUCTURE_EXTENSION] = 2;
+    priorities[STRUCTURE_CONTAINER] = 3;
+    priorities[STRUCTURE_TOWER] = 4;
+    priorities[STRUCTURE_STORAGE] = 5;
+    priorities[STRUCTURE_ROAD] = 10;
+
+    return priorities[structureType] || 6;
+}
+
+function findPriorityConstructionSite(creep) {
+    var sites = creep.room.find(FIND_MY_CONSTRUCTION_SITES);
+
+    if (sites.length === 0) {
+        return null;
+    }
+
+    sites.sort(function (left, right) {
+        var priorityDifference = getConstructionPriority(left.structureType) -
+                                 getConstructionPriority(right.structureType);
+        return priorityDifference ||
+               creep.pos.getRangeTo(left) - creep.pos.getRangeTo(right);
+    });
+    return sites[0];
+}
+
+function findRepairTarget(creep) {
+    var targets = creep.room.find(FIND_STRUCTURES, {
+        filter: function (structure) {
+            return (structure.structureType === STRUCTURE_CONTAINER ||
+                    structure.structureType === STRUCTURE_ROAD) &&
+                   structure.hits < structure.hitsMax * 0.6;
+        }
+    });
+
+    if (targets.length === 0) {
+        return null;
+    }
+
+    targets.sort(function (left, right) {
+        var leftPriority = left.structureType === STRUCTURE_CONTAINER ? 0 : 1;
+        var rightPriority = right.structureType === STRUCTURE_CONTAINER ? 0 : 1;
+        return leftPriority - rightPriority ||
+               left.hits / left.hitsMax - right.hits / right.hitsMax ||
+               creep.pos.getRangeTo(left) - creep.pos.getRangeTo(right);
+    });
+    return targets[0];
+}
+
 function deliverBuildOrUpgrade(creep) {
     if (transferToEnergyTarget(creep)) {
         return;
     }
 
-    var constructionSite = creep.pos.findClosestByPath(FIND_MY_CONSTRUCTION_SITES);
+    var constructionSite = findPriorityConstructionSite(creep);
 
     if (constructionSite) {
         if (creep.build(constructionSite) === ERR_NOT_IN_RANGE) {
@@ -492,9 +577,24 @@ function runBuilder(creep) {
         return;
     }
 
-    var constructionSite = creep.pos.findClosestByPath(FIND_MY_CONSTRUCTION_SITES);
+    var constructionSite = findPriorityConstructionSite(creep);
+    var repairTarget = findRepairTarget(creep);
 
-    if (constructionSite) {
+    if (constructionSite && constructionSite.structureType !== STRUCTURE_ROAD) {
+        if (creep.build(constructionSite) === ERR_NOT_IN_RANGE) {
+            creep.moveTo(constructionSite, {
+                visualizePathStyle: { stroke: '#00ff00' },
+                range: 3
+            });
+        }
+    } else if (repairTarget) {
+        if (creep.repair(repairTarget) === ERR_NOT_IN_RANGE) {
+            creep.moveTo(repairTarget, {
+                visualizePathStyle: { stroke: '#ff00ff' },
+                range: 3
+            });
+        }
+    } else if (constructionSite) {
         if (creep.build(constructionSite) === ERR_NOT_IN_RANGE) {
             creep.moveTo(constructionSite, {
                 visualizePathStyle: { stroke: '#00ff00' },
@@ -542,6 +642,15 @@ function tryCreateSite(room, x, y, structureType, planState) {
     if (planState.remaining <= 0 ||
         room.find(FIND_MY_CONSTRUCTION_SITES).length >= MAX_ROOM_SITES ||
         _.size(Game.constructionSites) >= MAX_GLOBAL_SITES) {
+        return false;
+    }
+
+    if (structureType === STRUCTURE_ROAD &&
+        room.find(FIND_MY_CONSTRUCTION_SITES, {
+            filter: function (site) {
+                return site.structureType === STRUCTURE_ROAD;
+            }
+        }).length >= MAX_ROAD_SITES) {
         return false;
     }
 
