@@ -4,7 +4,7 @@ var ROLE_HAULER = 'hauler';
 var ROLE_BUILDER = 'builder';
 var ROLE_UPGRADER = 'upgrader';
 var TARGET_WORKERS = 3;
-var AI_VERSION = 'bootstrap-12';
+var AI_VERSION = 'bootstrap-13';
 var BASIC_WORKER_BODY = [WORK, CARRY, MOVE];
 var REPLACEMENT_TRAVEL_TICKS = 25;
 var SPAWN_LOG_INTERVAL = 25;
@@ -19,6 +19,10 @@ var TOWER_REPAIR_ENERGY_RATIO = 0.5;
 var TOWER_REPAIR_HITS_RATIO = 0.75;
 var STORAGE_WITHDRAW_RESERVE = 1000;
 var ROOM_STATUS_LOG_INTERVAL = 100;
+var STORAGE_LOW_ENERGY = 2000;
+var STORAGE_SURPLUS_ENERGY = 20000;
+var MIN_DROPPED_ENERGY = 30;
+var CONTROLLER_CONTAINER_TARGET = 1000;
 
 function getBodyCost(body) {
     return _.sum(body, function (part) {
@@ -80,6 +84,39 @@ function getSourceContainers(room) {
     }
 
     return pairs;
+}
+
+function getControllerContainer(room) {
+    if (!room.controller) {
+        return null;
+    }
+
+    var sourceContainerIds = {};
+    _.each(getSourceContainers(room), function (pair) {
+        sourceContainerIds[pair.container.id] = true;
+    });
+
+    return room.controller.pos.findInRange(FIND_STRUCTURES, 3, {
+        filter: function (structure) {
+            return structure.structureType === STRUCTURE_CONTAINER &&
+                   !sourceContainerIds[structure.id];
+        }
+    })[0] || null;
+}
+
+function getEnergyBudget(room) {
+    if (!room.storage) {
+        return 'CONTAINER';
+    }
+
+    var energy = room.storage.store[RESOURCE_ENERGY];
+    if (energy < STORAGE_LOW_ENERGY) {
+        return 'LOW';
+    }
+    if (energy >= STORAGE_SURPLUS_ENERGY) {
+        return 'SURPLUS';
+    }
+    return 'NORMAL';
 }
 
 function canHarvestAndCarry(creep) {
@@ -301,6 +338,64 @@ function harvestEnergy(creep) {
     }
 }
 
+function collectRecoverableEnergy(creep) {
+    var maximumRange = creep.memory.role === ROLE_HAULER ? 50 : 5;
+    var dropped = creep.pos.findClosestByPath(FIND_DROPPED_RESOURCES, {
+        filter: function (resource) {
+            return resource.resourceType === RESOURCE_ENERGY &&
+                   resource.amount >= MIN_DROPPED_ENERGY &&
+                   creep.pos.getRangeTo(resource) <= maximumRange;
+        }
+    });
+
+    if (dropped) {
+        if (creep.pickup(dropped) === ERR_NOT_IN_RANGE) {
+            creep.moveTo(dropped, { visualizePathStyle: { stroke: '#ffff00' } });
+        }
+        return true;
+    }
+
+    var storeTarget = creep.pos.findClosestByPath(FIND_TOMBSTONES, {
+        filter: function (tombstone) {
+            return tombstone.store[RESOURCE_ENERGY] > 0 &&
+                   creep.pos.getRangeTo(tombstone) <= maximumRange;
+        }
+    }) || creep.pos.findClosestByPath(FIND_RUINS, {
+        filter: function (ruin) {
+            return ruin.store[RESOURCE_ENERGY] > 0 &&
+                   creep.pos.getRangeTo(ruin) <= maximumRange;
+        }
+    });
+
+    if (!storeTarget) {
+        return false;
+    }
+
+    if (creep.withdraw(storeTarget, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
+        creep.moveTo(storeTarget, { visualizePathStyle: { stroke: '#ffff00' } });
+    }
+    return true;
+}
+
+function withdrawSourceContainerEnergy(creep) {
+    var sourceContainers = _.map(getSourceContainers(creep.room), function (pair) {
+        return pair.container;
+    });
+    sourceContainers = _.filter(sourceContainers, function (structure) {
+        return structure.store[RESOURCE_ENERGY] > 0;
+    });
+    var container = creep.pos.findClosestByPath(sourceContainers);
+
+    if (!container) {
+        return false;
+    }
+
+    if (creep.withdraw(container, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
+        creep.moveTo(container, { visualizePathStyle: { stroke: '#ffaa00' } });
+    }
+    return true;
+}
+
 function withdrawContainerEnergy(creep) {
     var container = creep.pos.findClosestByPath(FIND_STRUCTURES, {
         filter: function (structure) {
@@ -322,7 +417,34 @@ function withdrawContainerEnergy(creep) {
 function withdrawStorageEnergy(creep) {
     var storage = creep.room.storage;
 
+    if (!storage || storage.store[RESOURCE_ENERGY] <= STORAGE_WITHDRAW_RESERVE ||
+        (creep.memory.role === ROLE_UPGRADER &&
+         getEnergyBudget(creep.room) === 'LOW')) {
+        return false;
+    }
+
+    if (creep.withdraw(storage, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
+        creep.moveTo(storage, { visualizePathStyle: { stroke: '#ffaa00' } });
+    }
+    return true;
+}
+
+function withdrawStorageForDistribution(creep) {
+    var storage = creep.room.storage;
+
     if (!storage || storage.store[RESOURCE_ENERGY] <= STORAGE_WITHDRAW_RESERVE) {
+        return false;
+    }
+
+    var essentialTarget = findEnergyTarget(creep);
+    var controllerContainer = getControllerContainer(creep.room);
+    var needsEnergy = essentialTarget ||
+                      (getEnergyBudget(creep.room) !== 'LOW' &&
+                       controllerContainer &&
+                       controllerContainer.store[RESOURCE_ENERGY] <
+                       CONTROLLER_CONTAINER_TARGET);
+
+    if (!needsEnergy) {
         return false;
     }
 
@@ -384,6 +506,20 @@ function transferToWorkerCreep(creep) {
 
     if (creep.transfer(target, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
         creep.moveTo(target, { visualizePathStyle: { stroke: '#ffff00' } });
+    }
+    return true;
+}
+
+function transferToControllerContainer(creep) {
+    var container = getControllerContainer(creep.room);
+
+    if (!container || container.store[RESOURCE_ENERGY] >=
+        CONTROLLER_CONTAINER_TARGET || getEnergyBudget(creep.room) === 'LOW') {
+        return false;
+    }
+
+    if (creep.transfer(container, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
+        creep.moveTo(container, { visualizePathStyle: { stroke: '#00ffff' } });
     }
     return true;
 }
@@ -471,7 +607,9 @@ function runWorker(creep) {
     if (creep.memory.working) {
         deliverBuildOrUpgrade(creep);
     } else {
-        harvestEnergy(creep);
+        if (!collectRecoverableEnergy(creep)) {
+            harvestEnergy(creep);
+        }
     }
 }
 
@@ -533,7 +671,7 @@ function runHauler(creep) {
 
     if (creep.memory.working) {
         if (!transferToEnergyTarget(creep)) {
-            if (transferToWorkerCreep(creep)) {
+            if (transferToControllerContainer(creep)) {
                 return;
             }
 
@@ -545,16 +683,22 @@ function runHauler(creep) {
                         visualizePathStyle: { stroke: '#ffff00' }
                     });
                 }
+            } else if (transferToWorkerCreep(creep)) {
+                return;
             } else if (creep.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
                 creep.memory.working = false;
                 creep.say('collect');
-                withdrawContainerEnergy(creep);
+                if (!collectRecoverableEnergy(creep)) {
+                    withdrawSourceContainerEnergy(creep);
+                }
             } else {
                 creep.say('standby');
             }
         }
     } else {
-        if (!withdrawContainerEnergy(creep) &&
+        if (!collectRecoverableEnergy(creep) &&
+            !withdrawSourceContainerEnergy(creep) &&
+            !withdrawStorageForDistribution(creep) &&
             creep.store[RESOURCE_ENERGY] > 0) {
             creep.memory.working = true;
         }
@@ -562,6 +706,28 @@ function runHauler(creep) {
 }
 
 function acquireEnergy(creep) {
+    var controllerContainer = creep.memory.role === ROLE_UPGRADER &&
+                              getControllerContainer(creep.room);
+
+    if (creep.memory.role === ROLE_UPGRADER && creep.room.storage &&
+        getEnergyBudget(creep.room) === 'LOW') {
+        creep.say('conserve');
+        return;
+    }
+
+    if (collectRecoverableEnergy(creep)) {
+        return;
+    }
+
+    if (controllerContainer && controllerContainer.store[RESOURCE_ENERGY] > 0) {
+        if (creep.withdraw(controllerContainer, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
+            creep.moveTo(controllerContainer, {
+                visualizePathStyle: { stroke: '#00ffff' }
+            });
+        }
+        return;
+    }
+
     if (!withdrawStorageEnergy(creep) &&
         !withdrawContainerEnergy(creep) &&
         creep.getActiveBodyparts(WORK) > 0) {
@@ -731,6 +897,58 @@ function planSourceContainers(room, spawn, planState) {
     }
 }
 
+function planControllerContainer(room, spawn, planState) {
+    if (room.controller.level < 4 || getControllerContainer(room)) {
+        return;
+    }
+
+    var existingSite = room.controller.pos.findInRange(
+        FIND_MY_CONSTRUCTION_SITES,
+        3,
+        {
+            filter: function (site) {
+                return site.structureType === STRUCTURE_CONTAINER &&
+                       site.pos.findInRange(FIND_SOURCES, 1).length === 0;
+            }
+        }
+    )[0];
+
+    if (existingSite) {
+        return;
+    }
+
+    var candidates = [];
+
+    for (var x = room.controller.pos.x - 3;
+         x <= room.controller.pos.x + 3;
+         x++) {
+        for (var y = room.controller.pos.y - 3;
+             y <= room.controller.pos.y + 3;
+             y++) {
+            var range = room.controller.pos.getRangeTo(x, y);
+            if (range >= 2 && range <= 3 && isOpenForBuilding(room, x, y)) {
+                candidates.push({ x: x, y: y, range: range });
+            }
+        }
+    }
+    candidates.sort(function (left, right) {
+        var leftSpawnRange = spawn.pos.getRangeTo(left.x, left.y);
+        var rightSpawnRange = spawn.pos.getRangeTo(right.x, right.y);
+        return leftSpawnRange - rightSpawnRange ||
+               left.range - right.range || left.x - right.x || left.y - right.y;
+    });
+
+    if (candidates.length > 0) {
+        tryCreateSite(
+            room,
+            candidates[0].x,
+            candidates[0].y,
+            STRUCTURE_CONTAINER,
+            planState
+        );
+    }
+}
+
 function planExtensions(room, spawn, planState) {
     var allowed = CONTROLLER_STRUCTURES[STRUCTURE_EXTENSION][room.controller.level] || 0;
     var needed = allowed - countStructuresAndSites(room, STRUCTURE_EXTENSION);
@@ -893,6 +1111,7 @@ function planRoom(room) {
 
     var planState = { remaining: MAX_NEW_SITES_PER_RUN };
     planSourceContainers(room, spawn, planState);
+    planControllerContainer(room, spawn, planState);
     planStorage(room, spawn, planState);
     planExtensions(room, spawn, planState);
     planTowers(room, spawn, planState);
@@ -980,7 +1199,7 @@ function getEconomyStatus(room, counts) {
         return 'BOOTSTRAP';
     }
     if (room.storage) {
-        return 'STORAGE';
+        return 'STORAGE-' + getEnergyBudget(room);
     }
     return 'CONTAINER';
 }
