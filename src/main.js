@@ -4,7 +4,7 @@ var ROLE_HAULER = 'hauler';
 var ROLE_BUILDER = 'builder';
 var ROLE_UPGRADER = 'upgrader';
 var TARGET_WORKERS = 3;
-var AI_VERSION = 'bootstrap-13';
+var AI_VERSION = 'bootstrap-14';
 var BASIC_WORKER_BODY = [WORK, CARRY, MOVE];
 var REPLACEMENT_TRAVEL_TICKS = 25;
 var SPAWN_LOG_INTERVAL = 25;
@@ -15,14 +15,16 @@ var MAX_GLOBAL_SITES = 90;
 var MAX_ROAD_SITES = 5;
 var BUILDER_SITES_PER_CREEP = 5;
 var TOWER_ENERGY_TARGET_RATIO = 0.75;
-var TOWER_REPAIR_ENERGY_RATIO = 0.5;
-var TOWER_REPAIR_HITS_RATIO = 0.75;
+var TOWER_REPAIR_ENERGY_RATIO = 0.8;
+var TOWER_REPAIR_HITS_RATIO = 0.3;
 var STORAGE_WITHDRAW_RESERVE = 1000;
 var ROOM_STATUS_LOG_INTERVAL = 100;
 var STORAGE_LOW_ENERGY = 2000;
 var STORAGE_SURPLUS_ENERGY = 20000;
 var MIN_DROPPED_ENERGY = 30;
 var CONTROLLER_CONTAINER_TARGET = 1000;
+var STORAGE_SECOND_UPGRADER_ENERGY = 5000;
+var MAX_UPGRADERS = 3;
 
 function getBodyCost(body) {
     return _.sum(body, function (part) {
@@ -46,20 +48,55 @@ function selectWorkerBody(room, productiveWorkerCount) {
     return BASIC_WORKER_BODY;
 }
 
+function repeatBodyPattern(pattern, energyCapacity, maximumParts) {
+    var body = [];
+    var patternCost = getBodyCost(pattern);
+
+    while (body.length + pattern.length <= maximumParts &&
+           getBodyCost(body) + patternCost <= energyCapacity) {
+        body = body.concat(pattern);
+    }
+
+    return body;
+}
+
+function getHaulerCarryParts(room) {
+    var body = repeatBodyPattern(
+        [CARRY, CARRY, MOVE],
+        room.energyCapacityAvailable,
+        18
+    );
+    return Math.max(2, _.filter(body, function (part) {
+        return part === CARRY;
+    }).length);
+}
+
 function selectRoleBody(room, role) {
     if (role === ROLE_HARVESTER) {
+        if (room.energyCapacityAvailable >= 750) {
+            return [WORK, WORK, WORK, WORK, WORK, CARRY, MOVE, MOVE, MOVE];
+        }
+        if (room.energyCapacityAvailable >= 550) {
+            return [WORK, WORK, WORK, WORK, CARRY, MOVE, MOVE];
+        }
         return room.energyCapacityAvailable >= 300 ?
             [WORK, WORK, CARRY, MOVE] : BASIC_WORKER_BODY;
     }
 
     if (role === ROLE_HAULER) {
-        if (room.energyCapacityAvailable >= 300) {
-            return [CARRY, CARRY, CARRY, CARRY, MOVE, MOVE];
-        }
-        return [CARRY, CARRY, MOVE];
+        return repeatBodyPattern(
+            [CARRY, CARRY, MOVE],
+            room.energyCapacityAvailable,
+            18
+        ) || [CARRY, CARRY, MOVE];
     }
 
-    return selectWorkerBody(room, 1);
+    var workBody = repeatBodyPattern(
+        [WORK, CARRY, MOVE],
+        room.energyCapacityAvailable,
+        18
+    );
+    return workBody.length > 0 ? workBody : BASIC_WORKER_BODY;
 }
 
 function getSourceContainers(room) {
@@ -179,10 +216,15 @@ function selectNextRole(room, sourceContainers) {
     var totalContainerEnergy = _.sum(sourceContainers, function (pair) {
         return pair.container.store[RESOURCE_ENERGY];
     });
-    var averageHaulRange = _.sum(sourceContainers, function (pair) {
+    var totalHaulRange = _.sum(sourceContainers, function (pair) {
         return pair.container.pos.getRangeTo(room.find(FIND_MY_SPAWNS)[0]);
-    }) / Math.max(1, sourceContainers.length);
-    var haulerTarget = Math.max(1, sourceContainers.length);
+    });
+    var haulerCarryParts = getHaulerCarryParts(room);
+    var requiredCarryParts = Math.ceil(totalHaulRange * 2 * 10 / 50);
+    var haulerTarget = Math.max(
+        1,
+        Math.ceil(requiredCarryParts / haulerCarryParts)
+    );
     var repairNeeded = room.find(FIND_STRUCTURES, {
         filter: function (structure) {
             return (structure.structureType === STRUCTURE_CONTAINER ||
@@ -200,15 +242,24 @@ function selectNextRole(room, sourceContainers) {
         builderTarget = 1;
     }
 
-    if (totalContainerEnergy > 1000 && averageHaulRange > 15) {
+    if (totalContainerEnergy > 1500 * sourceContainers.length) {
         haulerTarget++;
+    }
+
+    var upgraderTarget = 1;
+    if (room.storage &&
+        room.storage.store[RESOURCE_ENERGY] >= STORAGE_SECOND_UPGRADER_ENERGY) {
+        upgraderTarget = 2;
+    }
+    if (room.storage && getEnergyBudget(room) === 'SURPLUS') {
+        upgraderTarget = MAX_UPGRADERS;
     }
 
     var roleTargets = [
         { role: ROLE_HARVESTER, count: sourceContainers.length },
         { role: ROLE_HAULER, count: haulerTarget },
         { role: ROLE_BUILDER, count: builderTarget },
-        { role: ROLE_UPGRADER, count: 1 }
+        { role: ROLE_UPGRADER, count: upgraderTarget }
     ];
 
     for (var index = 0; index < roleTargets.length; index++) {
@@ -524,7 +575,7 @@ function transferToControllerContainer(creep) {
     return true;
 }
 
-function getConstructionPriority(structureType) {
+function getConstructionPriority(site, room) {
     var priorities = {};
     priorities[STRUCTURE_SPAWN] = 1;
     priorities[STRUCTURE_EXTENSION] = 2;
@@ -533,7 +584,20 @@ function getConstructionPriority(structureType) {
     priorities[STRUCTURE_STORAGE] = 5;
     priorities[STRUCTURE_ROAD] = 10;
 
-    return priorities[structureType] || 6;
+    if (room.controller && room.controller.level >= 4) {
+        if (site.structureType === STRUCTURE_STORAGE) {
+            return 1;
+        }
+        if (site.structureType === STRUCTURE_CONTAINER &&
+            site.pos.inRangeTo(room.controller, 3)) {
+            return 2;
+        }
+        if (site.structureType === STRUCTURE_EXTENSION) {
+            return 3;
+        }
+    }
+
+    return priorities[site.structureType] || 6;
 }
 
 function findPriorityConstructionSite(creep) {
@@ -544,8 +608,8 @@ function findPriorityConstructionSite(creep) {
     }
 
     sites.sort(function (left, right) {
-        var priorityDifference = getConstructionPriority(left.structureType) -
-                                 getConstructionPriority(right.structureType);
+        var priorityDifference = getConstructionPriority(left, creep.room) -
+                                 getConstructionPriority(right, creep.room);
         return priorityDifference ||
                creep.pos.getRangeTo(left) - creep.pos.getRangeTo(right);
     });
@@ -709,12 +773,6 @@ function acquireEnergy(creep) {
     var controllerContainer = creep.memory.role === ROLE_UPGRADER &&
                               getControllerContainer(creep.room);
 
-    if (creep.memory.role === ROLE_UPGRADER && creep.room.storage &&
-        getEnergyBudget(creep.room) === 'LOW') {
-        creep.say('conserve');
-        return;
-    }
-
     if (collectRecoverableEnergy(creep)) {
         return;
     }
@@ -725,6 +783,12 @@ function acquireEnergy(creep) {
                 visualizePathStyle: { stroke: '#00ffff' }
             });
         }
+        return;
+    }
+
+    if (creep.memory.role === ROLE_UPGRADER && creep.room.storage &&
+        getEnergyBudget(creep.room) === 'LOW') {
+        creep.say('conserve');
         return;
     }
 
