@@ -4,7 +4,7 @@ var ROLE_HAULER = 'hauler';
 var ROLE_BUILDER = 'builder';
 var ROLE_UPGRADER = 'upgrader';
 var TARGET_WORKERS = 3;
-var AI_VERSION = 'bootstrap-14';
+var AI_VERSION = 'bootstrap-15';
 var BASIC_WORKER_BODY = [WORK, CARRY, MOVE];
 var REPLACEMENT_TRAVEL_TICKS = 25;
 var SPAWN_LOG_INTERVAL = 25;
@@ -25,6 +25,8 @@ var MIN_DROPPED_ENERGY = 30;
 var CONTROLLER_CONTAINER_TARGET = 1000;
 var STORAGE_SECOND_UPGRADER_ENERGY = 5000;
 var MAX_UPGRADERS = 3;
+var HAULER_BACKLOG_HIGH_PER_SOURCE = 1500;
+var HAULER_BACKLOG_LOW_PER_SOURCE = 500;
 
 function getBodyCost(body) {
     return _.sum(body, function (part) {
@@ -214,7 +216,19 @@ function selectNextRole(room, sourceContainers) {
         return site.structureType !== STRUCTURE_ROAD;
     });
     var totalContainerEnergy = _.sum(sourceContainers, function (pair) {
-        return pair.container.store[RESOURCE_ENERGY];
+        var droppedEnergy = _.sum(pair.container.pos.findInRange(
+            FIND_DROPPED_RESOURCES,
+            1,
+            {
+                filter: function (resource) {
+                    return resource.resourceType === RESOURCE_ENERGY;
+                }
+            }
+        ), function (resource) {
+            return resource.amount;
+        });
+
+        return pair.container.store[RESOURCE_ENERGY] + droppedEnergy;
     });
     var totalHaulRange = _.sum(sourceContainers, function (pair) {
         return pair.container.pos.getRangeTo(room.find(FIND_MY_SPAWNS)[0]);
@@ -242,7 +256,15 @@ function selectNextRole(room, sourceContainers) {
         builderTarget = 1;
     }
 
-    if (totalContainerEnergy > 1500 * sourceContainers.length) {
+    if (totalContainerEnergy >
+        HAULER_BACKLOG_HIGH_PER_SOURCE * sourceContainers.length) {
+        room.memory.haulerBacklogBoost = true;
+    } else if (totalContainerEnergy <
+               HAULER_BACKLOG_LOW_PER_SOURCE * sourceContainers.length) {
+        room.memory.haulerBacklogBoost = false;
+    }
+
+    if (room.memory.haulerBacklogBoost) {
         haulerTarget++;
     }
 
@@ -578,19 +600,31 @@ function transferToControllerContainer(creep) {
 function getConstructionPriority(site, room) {
     var priorities = {};
     priorities[STRUCTURE_SPAWN] = 1;
-    priorities[STRUCTURE_EXTENSION] = 2;
+    priorities[STRUCTURE_EXTENSION] = 3;
     priorities[STRUCTURE_CONTAINER] = 3;
     priorities[STRUCTURE_TOWER] = 4;
     priorities[STRUCTURE_STORAGE] = 5;
     priorities[STRUCTURE_ROAD] = 10;
 
+    if (room.controller && room.controller.level >= 2 &&
+        site.structureType === STRUCTURE_CONTAINER &&
+        site.pos.inRangeTo(room.controller, 3)) {
+        return 1;
+    }
+
+    if (room.controller && room.controller.level >= 3 &&
+        site.structureType === STRUCTURE_TOWER &&
+        room.find(FIND_MY_STRUCTURES, {
+            filter: function (structure) {
+                return structure.structureType === STRUCTURE_TOWER;
+            }
+        }).length === 0) {
+        return 2;
+    }
+
     if (room.controller && room.controller.level >= 4) {
         if (site.structureType === STRUCTURE_STORAGE) {
             return 1;
-        }
-        if (site.structureType === STRUCTURE_CONTAINER &&
-            site.pos.inRangeTo(room.controller, 3)) {
-            return 2;
         }
         if (site.structureType === STRUCTURE_EXTENSION) {
             return 3;
@@ -701,6 +735,108 @@ function assignHarvesterPair(creep, pairs) {
     return pair;
 }
 
+function getHaulerCarryCapacity(creep) {
+    return creep.getActiveBodyparts(CARRY) * CARRY_CAPACITY;
+}
+
+function assignHaulerPair(creep, pairs) {
+    var assignedCapacity = {};
+
+    _.each(pairs, function (pair) {
+        assignedCapacity[pair.container.id] = 0;
+    });
+
+    for (var name in Game.creeps) {
+        var other = Game.creeps[name];
+        if (other.name !== creep.name &&
+            other.memory.role === ROLE_HAULER &&
+            assignedCapacity[other.memory.containerId] !== undefined) {
+            assignedCapacity[other.memory.containerId] +=
+                getHaulerCarryCapacity(other);
+        }
+    }
+
+    var spawn = creep.room.find(FIND_MY_SPAWNS)[0];
+    var pair = _.min(pairs, function (candidate) {
+        var haulRange = spawn ?
+            candidate.container.pos.getRangeTo(spawn) : 1;
+        var requiredCapacity = Math.max(1, haulRange * 2 * 10);
+
+        return assignedCapacity[candidate.container.id] / requiredCapacity;
+    });
+
+    if (pair && pair.container) {
+        creep.memory.containerId = pair.container.id;
+        creep.memory.sourceId = pair.source.id;
+    }
+
+    return pair && pair.container ? pair : null;
+}
+
+function getHaulerPair(creep) {
+    var pairs = getSourceContainers(creep.room);
+    var container = creep.memory.containerId &&
+                    Game.getObjectById(creep.memory.containerId);
+    var source = creep.memory.sourceId &&
+                 Game.getObjectById(creep.memory.sourceId);
+
+    if (container && source && source.pos.inRangeTo(container, 1)) {
+        return { source: source, container: container };
+    }
+
+    delete creep.memory.containerId;
+    delete creep.memory.sourceId;
+    return assignHaulerPair(creep, pairs);
+}
+
+function collectAssignedSourceEnergy(creep) {
+    var pair = getHaulerPair(creep);
+
+    if (!pair) {
+        return collectRecoverableEnergy(creep) ||
+               withdrawSourceContainerEnergy(creep);
+    }
+
+    var dropped = pair.container.pos.findInRange(FIND_DROPPED_RESOURCES, 1, {
+        filter: function (resource) {
+            return resource.resourceType === RESOURCE_ENERGY &&
+                   resource.amount >= MIN_DROPPED_ENERGY;
+        }
+    });
+    dropped.sort(function (left, right) {
+        return right.amount - left.amount;
+    });
+
+    if (dropped.length > 0) {
+        if (creep.pickup(dropped[0]) === ERR_NOT_IN_RANGE) {
+            creep.moveTo(dropped[0], {
+                visualizePathStyle: { stroke: '#ffff00' }
+            });
+        }
+        return true;
+    }
+
+    if (pair.container.store[RESOURCE_ENERGY] > 0) {
+        if (creep.withdraw(pair.container, RESOURCE_ENERGY) === ERR_NOT_IN_RANGE) {
+            creep.moveTo(pair.container, {
+                visualizePathStyle: { stroke: '#ffaa00' }
+            });
+        }
+        return true;
+    }
+
+    if (creep.store[RESOURCE_ENERGY] > 0) {
+        creep.memory.working = true;
+        creep.say('deliver');
+        return false;
+    }
+
+    creep.moveTo(pair.container, {
+        visualizePathStyle: { stroke: '#ffaa00' }
+    });
+    return true;
+}
+
 function runHarvester(creep) {
     var pairs = getSourceContainers(creep.room);
     var source = creep.memory.sourceId && Game.getObjectById(creep.memory.sourceId);
@@ -752,16 +888,13 @@ function runHauler(creep) {
             } else if (creep.store.getFreeCapacity(RESOURCE_ENERGY) > 0) {
                 creep.memory.working = false;
                 creep.say('collect');
-                if (!collectRecoverableEnergy(creep)) {
-                    withdrawSourceContainerEnergy(creep);
-                }
+                collectAssignedSourceEnergy(creep);
             } else {
                 creep.say('standby');
             }
         }
     } else {
-        if (!collectRecoverableEnergy(creep) &&
-            !withdrawSourceContainerEnergy(creep) &&
+        if (!collectAssignedSourceEnergy(creep) &&
             !withdrawStorageForDistribution(creep) &&
             creep.store[RESOURCE_ENERGY] > 0) {
             creep.memory.working = true;
@@ -962,7 +1095,7 @@ function planSourceContainers(room, spawn, planState) {
 }
 
 function planControllerContainer(room, spawn, planState) {
-    if (room.controller.level < 4 || getControllerContainer(room)) {
+    if (room.controller.level < 2 || getControllerContainer(room)) {
         return;
     }
 
@@ -1177,8 +1310,8 @@ function planRoom(room) {
     planSourceContainers(room, spawn, planState);
     planControllerContainer(room, spawn, planState);
     planStorage(room, spawn, planState);
-    planExtensions(room, spawn, planState);
     planTowers(room, spawn, planState);
+    planExtensions(room, spawn, planState);
     planRoads(room, spawn, planState);
 }
 
