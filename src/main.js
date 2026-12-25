@@ -4,7 +4,7 @@ var ROLE_HAULER = 'hauler';
 var ROLE_BUILDER = 'builder';
 var ROLE_UPGRADER = 'upgrader';
 var TARGET_WORKERS = 3;
-var AI_VERSION = 'bootstrap-19';
+var AI_VERSION = 'bootstrap-21';
 var BASIC_WORKER_BODY = [WORK, CARRY, MOVE];
 var REPLACEMENT_TRAVEL_TICKS = 25;
 var SPAWN_LOG_INTERVAL = 25;
@@ -37,6 +37,8 @@ var MAINTENANCE_HITS_RATIO = 0.6;
 var CRITICAL_ROAD_HITS_RATIO = 0.3;
 var CRITICAL_ROADS_PER_EXTRA_BUILDER = 3;
 var MAX_BUILDERS = 2;
+var EXTENSION_SEARCH_RANGE = 8;
+var MAX_EXTENSION_PATH_DETOUR = 4;
 
 function getBodyCost(body) {
     return _.sum(body, function (part) {
@@ -741,6 +743,7 @@ function assignHarvesterPair(creep, pairs) {
         var other = Game.creeps[name];
         if (other.name !== creep.name &&
             other.memory.role === ROLE_HARVESTER &&
+            other.room.name === creep.room.name &&
             other.memory.containerId) {
             assignments[other.memory.containerId] = true;
         }
@@ -756,6 +759,56 @@ function assignHarvesterPair(creep, pairs) {
     }
 
     return pair;
+}
+
+function rebalanceHarvesterPair(creep, pairs) {
+    if (!creep.memory.containerId || pairs.length === 0) {
+        return null;
+    }
+
+    var assignedCounts = {};
+    var assignedToCurrent = [];
+
+    _.each(pairs, function (pair) {
+        assignedCounts[pair.container.id] = 0;
+    });
+
+    for (var name in Game.creeps) {
+        var harvester = Game.creeps[name];
+        if (harvester.memory.role !== ROLE_HARVESTER ||
+            harvester.room.name !== creep.room.name ||
+            assignedCounts[harvester.memory.containerId] === undefined) {
+            continue;
+        }
+
+        assignedCounts[harvester.memory.containerId]++;
+        if (harvester.memory.containerId === creep.memory.containerId) {
+            assignedToCurrent.push(harvester);
+        }
+    }
+
+    var unassignedPair = _.find(pairs, function (pair) {
+        return assignedCounts[pair.container.id] === 0;
+    });
+
+    if (!unassignedPair || assignedToCurrent.length <= 1) {
+        return null;
+    }
+
+    assignedToCurrent.sort(function (left, right) {
+        var leftTtl = left.ticksToLive === undefined ? 0 : left.ticksToLive;
+        var rightTtl = right.ticksToLive === undefined ? 0 : right.ticksToLive;
+        return rightTtl - leftTtl || left.name.localeCompare(right.name);
+    });
+
+    if (assignedToCurrent[0].name !== creep.name) {
+        return null;
+    }
+
+    creep.memory.sourceId = unassignedPair.source.id;
+    creep.memory.containerId = unassignedPair.container.id;
+    creep.say('rebalance');
+    return unassignedPair;
 }
 
 function getHaulerCarryCapacity(creep) {
@@ -871,7 +924,8 @@ function runHarvester(creep) {
     var pair;
 
     if (source && container) {
-        pair = { source: source, container: container };
+        pair = rebalanceHarvesterPair(creep, pairs) ||
+               { source: source, container: container };
     } else {
         pair = assignHarvesterPair(creep, pairs);
     }
@@ -1177,18 +1231,60 @@ function planExtensions(room, spawn, planState) {
     var needed = allowed - countStructuresAndSites(room, STRUCTURE_EXTENSION);
     var candidates = [];
 
-    for (var range = 2; range <= 4; range++) {
+    for (var range = 2; range <= EXTENSION_SEARCH_RANGE; range++) {
         for (var x = spawn.pos.x - range; x <= spawn.pos.x + range; x++) {
             for (var y = spawn.pos.y - range; y <= spawn.pos.y + range; y++) {
                 if (spawn.pos.getRangeTo(x, y) === range &&
                     (x + y) % 2 === 0 && isOpenForBuilding(room, x, y)) {
-                    candidates.push({ x: x, y: y, range: range });
+                    var position = new RoomPosition(x, y, room.name);
+                    var path = room.findPath(spawn.pos, position, {
+                        ignoreCreeps: true,
+                        range: 1,
+                        swampCost: 5,
+                        maxOps: 4000
+                    });
+                    var lastStep = path[path.length - 1];
+                    var pathReachesCandidate = path.length > 0 &&
+                        position.getRangeTo(lastStep.x, lastStep.y) <= 1;
+                    var directSteps = Math.max(1, range - 1);
+
+                    if (!pathReachesCandidate ||
+                        path.length - directSteps > MAX_EXTENSION_PATH_DETOUR) {
+                        continue;
+                    }
+
+                    var pathCost = _.sum(path, function (step) {
+                        var structures = room.lookForAt(
+                            LOOK_STRUCTURES,
+                            step.x,
+                            step.y
+                        );
+                        var hasRoad = _.some(structures, function (structure) {
+                            return structure.structureType === STRUCTURE_ROAD;
+                        });
+
+                        if (hasRoad) {
+                            return 1;
+                        }
+                        return room.getTerrain().get(step.x, step.y) ===
+                            TERRAIN_MASK_SWAMP ? 5 : 2;
+                    });
+
+                    candidates.push({
+                        x: x,
+                        y: y,
+                        range: range,
+                        pathLength: path.length,
+                        pathCost: pathCost
+                    });
                 }
             }
         }
     }
     candidates.sort(function (left, right) {
-        return left.range - right.range || left.x - right.x || left.y - right.y;
+        return left.pathCost - right.pathCost ||
+               left.pathLength - right.pathLength ||
+               left.range - right.range || left.x - right.x || left.y - right.y;
     });
 
     for (var index = 0;
