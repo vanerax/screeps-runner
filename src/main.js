@@ -4,7 +4,7 @@ var ROLE_HAULER = 'hauler';
 var ROLE_BUILDER = 'builder';
 var ROLE_UPGRADER = 'upgrader';
 var TARGET_WORKERS = 3;
-var AI_VERSION = 'bootstrap-18';
+var AI_VERSION = 'bootstrap-19';
 var BASIC_WORKER_BODY = [WORK, CARRY, MOVE];
 var REPLACEMENT_TRAVEL_TICKS = 25;
 var SPAWN_LOG_INTERVAL = 25;
@@ -31,6 +31,8 @@ var HOSTILE_LOG_INTERVAL = 25;
 var HOSTILE_NOTIFY_INTERVAL = 500;
 var CORE_RAMPART_MIN_RCL = 3;
 var RAMPART_REPAIR_TARGET = 50000;
+var RAMPART_EMERGENCY_HITS = 5000;
+var TOWER_DEFENSE_ENERGY_RESERVE = 200;
 var MAINTENANCE_HITS_RATIO = 0.6;
 var CRITICAL_ROAD_HITS_RATIO = 0.3;
 var CRITICAL_ROADS_PER_EXTRA_BUILDER = 3;
@@ -1419,6 +1421,19 @@ function findTowerRepairTarget(tower) {
     });
 }
 
+function findEmergencyRampart(room) {
+    var ramparts = room.find(FIND_MY_STRUCTURES, {
+        filter: function (structure) {
+            return structure.structureType === STRUCTURE_RAMPART &&
+                   structure.hits < RAMPART_EMERGENCY_HITS;
+        }
+    });
+
+    return _.min(ramparts, function (rampart) {
+        return rampart.hits;
+    });
+}
+
 function getHostileThreatScore(creep) {
     var threat = creep.getActiveBodyparts(HEAL) * 1000 +
                  creep.getActiveBodyparts(RANGED_ATTACK) * 100 +
@@ -1493,6 +1508,7 @@ function runTowers(room) {
             return creep.hits < creep.hitsMax;
         }
     })[0];
+    var emergencyRampart = findEmergencyRampart(room);
 
     for (var index = 0; index < towers.length; index++) {
         var tower = towers[index];
@@ -1501,6 +1517,10 @@ function runTowers(room) {
             tower.attack(hostile);
         } else if (injuredCreep) {
             tower.heal(injuredCreep);
+        } else if (emergencyRampart &&
+                   tower.store[RESOURCE_ENERGY] >=
+                   TOWER_DEFENSE_ENERGY_RESERVE) {
+            tower.repair(emergencyRampart);
         } else if (tower.store[RESOURCE_ENERGY] >=
                    tower.store.getCapacity(RESOURCE_ENERGY) *
                    TOWER_REPAIR_ENERGY_RATIO) {
