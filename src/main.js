@@ -4,7 +4,7 @@ var ROLE_HAULER = 'hauler';
 var ROLE_BUILDER = 'builder';
 var ROLE_UPGRADER = 'upgrader';
 var TARGET_WORKERS = 3;
-var AI_VERSION = 'bootstrap-15';
+var AI_VERSION = 'bootstrap-18';
 var BASIC_WORKER_BODY = [WORK, CARRY, MOVE];
 var REPLACEMENT_TRAVEL_TICKS = 25;
 var SPAWN_LOG_INTERVAL = 25;
@@ -27,6 +27,14 @@ var STORAGE_SECOND_UPGRADER_ENERGY = 5000;
 var MAX_UPGRADERS = 3;
 var HAULER_BACKLOG_HIGH_PER_SOURCE = 1500;
 var HAULER_BACKLOG_LOW_PER_SOURCE = 500;
+var HOSTILE_LOG_INTERVAL = 25;
+var HOSTILE_NOTIFY_INTERVAL = 500;
+var CORE_RAMPART_MIN_RCL = 3;
+var RAMPART_REPAIR_TARGET = 50000;
+var MAINTENANCE_HITS_RATIO = 0.6;
+var CRITICAL_ROAD_HITS_RATIO = 0.3;
+var CRITICAL_ROADS_PER_EXTRA_BUILDER = 3;
+var MAX_BUILDERS = 2;
 
 function getBodyCost(body) {
     return _.sum(body, function (part) {
@@ -71,6 +79,22 @@ function getHaulerCarryParts(room) {
     return Math.max(2, _.filter(body, function (part) {
         return part === CARRY;
     }).length);
+}
+
+function getSourceBacklog(pair) {
+    var droppedEnergy = _.sum(pair.container.pos.findInRange(
+        FIND_DROPPED_RESOURCES,
+        1,
+        {
+            filter: function (resource) {
+                return resource.resourceType === RESOURCE_ENERGY;
+            }
+        }
+    ), function (resource) {
+        return resource.amount;
+    });
+
+    return pair.container.store[RESOURCE_ENERGY] + droppedEnergy;
 }
 
 function selectRoleBody(room, role) {
@@ -216,19 +240,7 @@ function selectNextRole(room, sourceContainers) {
         return site.structureType !== STRUCTURE_ROAD;
     });
     var totalContainerEnergy = _.sum(sourceContainers, function (pair) {
-        var droppedEnergy = _.sum(pair.container.pos.findInRange(
-            FIND_DROPPED_RESOURCES,
-            1,
-            {
-                filter: function (resource) {
-                    return resource.resourceType === RESOURCE_ENERGY;
-                }
-            }
-        ), function (resource) {
-            return resource.amount;
-        });
-
-        return pair.container.store[RESOURCE_ENERGY] + droppedEnergy;
+        return getSourceBacklog(pair);
     });
     var totalHaulRange = _.sum(sourceContainers, function (pair) {
         return pair.container.pos.getRangeTo(room.find(FIND_MY_SPAWNS)[0]);
@@ -239,21 +251,29 @@ function selectNextRole(room, sourceContainers) {
         1,
         Math.ceil(requiredCarryParts / haulerCarryParts)
     );
-    var repairNeeded = room.find(FIND_STRUCTURES, {
+    var maintenanceTargets = room.find(FIND_STRUCTURES, {
         filter: function (structure) {
             return (structure.structureType === STRUCTURE_CONTAINER ||
                     structure.structureType === STRUCTURE_ROAD) &&
-                   structure.hits < structure.hitsMax * 0.6;
+                   structure.hits < structure.hitsMax * MAINTENANCE_HITS_RATIO;
         }
-    }).length > 0;
+    });
+    var criticalRoads = _.filter(maintenanceTargets, function (structure) {
+        return structure.structureType === STRUCTURE_ROAD &&
+               structure.hits < structure.hitsMax * CRITICAL_ROAD_HITS_RATIO;
+    }).length;
     var builderTarget = 0;
 
     if (constructionSites.length > 0) {
-        builderTarget = Math.min(2, Math.max(1, Math.ceil(
+        builderTarget = Math.min(MAX_BUILDERS, Math.max(1, Math.ceil(
             Math.max(1, nonRoadSites.length) / BUILDER_SITES_PER_CREEP
         )));
-    } else if (repairNeeded) {
+    } else if (maintenanceTargets.length > 0) {
         builderTarget = 1;
+    }
+
+    if (criticalRoads >= CRITICAL_ROADS_PER_EXTRA_BUILDER) {
+        builderTarget = MAX_BUILDERS;
     }
 
     if (totalContainerEnergy >
@@ -604,6 +624,7 @@ function getConstructionPriority(site, room) {
     priorities[STRUCTURE_CONTAINER] = 3;
     priorities[STRUCTURE_TOWER] = 4;
     priorities[STRUCTURE_STORAGE] = 5;
+    priorities[STRUCTURE_RAMPART] = 2;
     priorities[STRUCTURE_ROAD] = 10;
 
     if (room.controller && room.controller.level >= 2 &&
@@ -655,7 +676,7 @@ function findRepairTarget(creep) {
         filter: function (structure) {
             return (structure.structureType === STRUCTURE_CONTAINER ||
                     structure.structureType === STRUCTURE_ROAD) &&
-                   structure.hits < structure.hitsMax * 0.6;
+                   structure.hits < structure.hitsMax * MAINTENANCE_HITS_RATIO;
         }
     });
 
@@ -761,8 +782,11 @@ function assignHaulerPair(creep, pairs) {
         var haulRange = spawn ?
             candidate.container.pos.getRangeTo(spawn) : 1;
         var requiredCapacity = Math.max(1, haulRange * 2 * 10);
+        var backlog = getSourceBacklog(candidate);
+        var backlogPressure = backlog / Math.max(1, requiredCapacity);
 
-        return assignedCapacity[candidate.container.id] / requiredCapacity;
+        return assignedCapacity[candidate.container.id] / requiredCapacity -
+               backlogPressure;
     });
 
     if (pair && pair.container) {
@@ -1218,6 +1242,64 @@ function planTowers(room, spawn, planState) {
     }
 }
 
+function isCoreRampartStructure(structure) {
+    return structure.structureType === STRUCTURE_SPAWN ||
+           structure.structureType === STRUCTURE_STORAGE ||
+           structure.structureType === STRUCTURE_TOWER ||
+           structure.structureType === STRUCTURE_TERMINAL;
+}
+
+function planCoreRamparts(room, planState) {
+    if (room.controller.level < CORE_RAMPART_MIN_RCL) {
+        return;
+    }
+
+    var coreStructures = room.find(FIND_MY_STRUCTURES, {
+        filter: isCoreRampartStructure
+    });
+
+    coreStructures.sort(function (left, right) {
+        var priorities = {};
+        priorities[STRUCTURE_SPAWN] = 1;
+        priorities[STRUCTURE_TOWER] = 2;
+        priorities[STRUCTURE_STORAGE] = 3;
+        priorities[STRUCTURE_TERMINAL] = 4;
+        return priorities[left.structureType] - priorities[right.structureType];
+    });
+
+    for (var index = 0;
+         index < coreStructures.length && planState.remaining > 0;
+         index++) {
+        var structure = coreStructures[index];
+        var hasRampart = _.some(
+            room.lookForAt(LOOK_STRUCTURES, structure.pos.x, structure.pos.y),
+            function (candidate) {
+                return candidate.structureType === STRUCTURE_RAMPART;
+            }
+        );
+        var hasRampartSite = _.some(
+            room.lookForAt(
+                LOOK_CONSTRUCTION_SITES,
+                structure.pos.x,
+                structure.pos.y
+            ),
+            function (site) {
+                return site.structureType === STRUCTURE_RAMPART;
+            }
+        );
+
+        if (!hasRampart && !hasRampartSite) {
+            tryCreateSite(
+                room,
+                structure.pos.x,
+                structure.pos.y,
+                STRUCTURE_RAMPART,
+                planState
+            );
+        }
+    }
+}
+
 function planStorage(room, spawn, planState) {
     var allowed = CONTROLLER_STRUCTURES[STRUCTURE_STORAGE][room.controller.level] || 0;
 
@@ -1311,6 +1393,7 @@ function planRoom(room) {
     planControllerContainer(room, spawn, planState);
     planStorage(room, spawn, planState);
     planTowers(room, spawn, planState);
+    planCoreRamparts(room, planState);
     planExtensions(room, spawn, planState);
     planRoads(room, spawn, planState);
 }
@@ -1318,9 +1401,13 @@ function planRoom(room) {
 function findTowerRepairTarget(tower) {
     var damagedStructures = tower.room.find(FIND_STRUCTURES, {
         filter: function (structure) {
-            if (structure.structureType === STRUCTURE_WALL ||
-                structure.structureType === STRUCTURE_RAMPART) {
+            if (structure.structureType === STRUCTURE_WALL) {
                 return false;
+            }
+
+            if (structure.structureType === STRUCTURE_RAMPART) {
+                return structure.my &&
+                       structure.hits < RAMPART_REPAIR_TARGET;
             }
 
             return structure.hits < structure.hitsMax * TOWER_REPAIR_HITS_RATIO;
@@ -1332,7 +1419,65 @@ function findTowerRepairTarget(tower) {
     });
 }
 
+function getHostileThreatScore(creep) {
+    var threat = creep.getActiveBodyparts(HEAL) * 1000 +
+                 creep.getActiveBodyparts(RANGED_ATTACK) * 100 +
+                 creep.getActiveBodyparts(ATTACK) * 100 +
+                 creep.getActiveBodyparts(WORK) * 10;
+    var damageRatio = 1 - creep.hits / Math.max(1, creep.hitsMax);
+
+    return threat + damageRatio;
+}
+
+function findTowerHostile(room) {
+    var hostiles = room.find(FIND_HOSTILE_CREEPS);
+
+    if (hostiles.length === 0) {
+        return null;
+    }
+
+    return _.max(hostiles, getHostileThreatScore);
+}
+
+function reportHostiles(room, hostile) {
+    if (!room.memory.defense) {
+        room.memory.defense = {};
+    }
+
+    var defense = room.memory.defense;
+
+    if (!hostile) {
+        if (defense.active) {
+            console.log('Defense ' + room.name + ': hostiles cleared');
+        }
+        defense.active = false;
+        return;
+    }
+
+    var owner = hostile.owner ? hostile.owner.username : 'unknown';
+    var message = 'Hostile ' + owner + ' detected in ' + room.name +
+                  ' at (' + hostile.pos.x + ',' + hostile.pos.y + ')';
+
+    if (!defense.lastLogTick ||
+        Game.time - defense.lastLogTick >= HOSTILE_LOG_INTERVAL) {
+        console.log('Defense ' + room.name + ': ' + message);
+        defense.lastLogTick = Game.time;
+    }
+
+    if (!defense.active || !defense.lastNotifyTick ||
+        Game.time - defense.lastNotifyTick >= HOSTILE_NOTIFY_INTERVAL) {
+        Game.notify(message, 30);
+        defense.lastNotifyTick = Game.time;
+    }
+
+    defense.active = true;
+    defense.owner = owner;
+    defense.lastSeenTick = Game.time;
+}
+
 function runTowers(room) {
+    var hostile = findTowerHostile(room);
+    reportHostiles(room, hostile);
     var towers = room.find(FIND_MY_STRUCTURES, {
         filter: function (structure) {
             return structure.structureType === STRUCTURE_TOWER;
@@ -1343,7 +1488,6 @@ function runTowers(room) {
         return;
     }
 
-    var hostile = room.find(FIND_HOSTILE_CREEPS)[0];
     var injuredCreep = room.find(FIND_MY_CREEPS, {
         filter: function (creep) {
             return creep.hits < creep.hitsMax;
@@ -1410,12 +1554,38 @@ function drawRoomStatus(room) {
     var status = getEconomyStatus(room, counts);
     var storageEnergy = room.storage ? room.storage.store[RESOURCE_ENERGY] : 0;
     var siteCount = room.find(FIND_MY_CONSTRUCTION_SITES).length;
+    var damagedRoads = room.find(FIND_STRUCTURES, {
+        filter: function (structure) {
+            return structure.structureType === STRUCTURE_ROAD &&
+                   structure.hits < structure.hitsMax * MAINTENANCE_HITS_RATIO;
+        }
+    }).length;
+    var criticalRoads = room.find(FIND_STRUCTURES, {
+        filter: function (structure) {
+            return structure.structureType === STRUCTURE_ROAD &&
+                   structure.hits < structure.hitsMax *
+                   CRITICAL_ROAD_HITS_RATIO;
+        }
+    }).length;
+    var towerEnergy = _.sum(room.find(FIND_MY_STRUCTURES, {
+        filter: function (structure) {
+            return structure.structureType === STRUCTURE_TOWER;
+        }
+    }), function (tower) {
+        return tower.store[RESOURCE_ENERGY];
+    });
+    var sourceBacklogs = _.map(getSourceContainers(room), function (pair) {
+        return getSourceBacklog(pair);
+    });
     var lines = [
         AI_VERSION + ' | ' + status,
         'RCL ' + room.controller.level +
             ' ' + room.controller.progress + '/' + room.controller.progressTotal,
         'Energy ' + room.energyAvailable + '/' + room.energyCapacityAvailable,
         'Storage ' + storageEnergy + ' | Sites ' + siteCount,
+        'Tower ' + towerEnergy + ' | Roads ' + damagedRoads +
+            '/' + criticalRoads,
+        'Backlog ' + sourceBacklogs.join('/'),
         'W' + counts[ROLE_WORKER] +
             ' H' + counts[ROLE_HARVESTER] +
             ' C' + counts[ROLE_HAULER] +
@@ -1439,6 +1609,9 @@ function drawRoomStatus(room) {
             ', energy=' + room.energyAvailable + '/' + room.energyCapacityAvailable +
             ', storage=' + storageEnergy +
             ', sites=' + siteCount +
+            ', towerEnergy=' + towerEnergy +
+            ', roads=' + damagedRoads + '/' + criticalRoads +
+            ', backlog=' + sourceBacklogs.join('/') +
             ', roles=W' + counts[ROLE_WORKER] +
             '/H' + counts[ROLE_HARVESTER] +
             '/C' + counts[ROLE_HAULER] +
